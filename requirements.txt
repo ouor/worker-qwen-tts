@@ -1,0 +1,10 @@
+torch>=2.4.0
+torchaudio
+transformers>=4.44.0
+accelerate
+soundfile
+librosa
+requests
+runpod==1.7.9
+qwen-tts
+# flash-attn --no-build-isolation # This usually needs to be installed separately or from a wheel to save time

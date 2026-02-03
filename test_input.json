@@ -1,0 +1,8 @@
+{
+    "input": {
+        "text": "Qwen TTS is a text-to-speech model developed by Alibaba Cloud.",
+        "ref_audio": "https://github.com/ouor/common-ai-server/raw/refs/heads/main/test/v2.mp3",
+        "ref_text": "어쩐지 한번 나갔다간 다시는 들어올 수 없을 것 같은 기분이 드는거야",
+        "seed": 42
+    }
+}
