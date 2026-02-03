@@ -1,5 +1,6 @@
 import torch
 import os
+import hf_transfer
 from qwen_tts import Qwen3TTSModel
 
 def download_model():
