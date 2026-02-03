@@ -6,8 +6,14 @@ import io
 import requests
 from qwen_tts import Qwen3TTSModel
 import runpod
-from runpod.serverless.utils import rp_upload, rp_cleanup
+from runpod.serverless.utils import rp_upload
 from runpod.serverless.utils.rp_validator import validate
+import subprocess
+import tempfile
+import shutil
+import socket
+import ipaddress
+from urllib.parse import urlparse
 
 from schemas import INPUT_SCHEMA
 
@@ -32,32 +38,95 @@ class ModelHandler:
 MODELS = ModelHandler()
 
 def _save_and_upload_audio(wav_data, sr, job_id):
-    os.makedirs(f"/{job_id}", exist_ok=True)
-    audio_path = os.path.join(f"/{job_id}", "output.wav")
-    
-    # Save to wav file
-    sf.write(audio_path, wav_data, sr)
+    """Save generated waveform, encode to libopus/ogg with ffmpeg, upload or return data URL.
 
-    if os.environ.get("BUCKET_ENDPOINT_URL", False):
-        # Implementation for cloud storage upload if needed
-        # Note: rp_upload.upload_image exists, might need rp_upload.upload_file for generic files
-        audio_url = rp_upload.upload_file(job_id, audio_path)
-    else:
-        with open(audio_path, "rb") as audio_file:
-            audio_encoded = base64.b64encode(audio_file.read()).decode("utf-8")
-            audio_url = f"data:audio/wav;base64,{audio_encoded}"
+    Returns: base64-encoded ogg/opus audio string (no data: prefix)
+    """
+    tmp_root = tempfile.mkdtemp(prefix=f"qwen_tts_{job_id}_", dir=os.getenv("TMPDIR", "/tmp"))
+    try:
+        wav_path = os.path.join(tmp_root, "output.wav")
+        ogg_path = os.path.join(tmp_root, "output.ogg")
 
-    rp_cleanup.clean([f"/{job_id}"])
-    return audio_url
+        # Save to wav file first
+        sf.write(wav_path, wav_data, sr)
 
-def download_file(url):
-    response = requests.get(url)
-    response.raise_for_status()
-    # Save to a temporary location
-    temp_path = "temp_ref_audio.wav"
-    with open(temp_path, "wb") as f:
-        f.write(response.content)
-    return temp_path
+        # Convert to opus in ogg container (fixed policy)
+        ff_cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", wav_path,
+            "-c:a", "libopus",
+            "-b:a", "96k",
+            ogg_path
+        ]
+        subprocess.run(ff_cmd, check=True)
+
+        with open(ogg_path, "rb") as f:
+            audio_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+        return audio_b64
+    finally:
+        try:
+            shutil.rmtree(tmp_root)
+        except Exception:
+            pass
+
+def is_public_url(url: str) -> bool:
+    """Basic SSRF protection: only allow http/https and public IPs."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = parsed.hostname
+        if not host:
+            return False
+
+        # Resolve host to IPs and ensure none are private/loopback/reserved
+        for res in socket.getaddrinfo(host, None):
+            ip = res[4][0]
+            ip_obj = ipaddress.ip_address(ip)
+            if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def download_file(url: str, max_bytes: int = 20 * 1024 * 1024) -> str:
+    """Download URL to a temporary file safely (stream, timeout, size limit). Returns path."""
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix="ref_audio_", suffix="", dir=os.getenv("TMPDIR", "/tmp"))
+    os.close(tmp_fd)
+    try:
+        with requests.get(url, stream=True, timeout=(5, 30)) as r:
+            r.raise_for_status()
+            total = 0
+            with open(tmp_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=8192):
+                    if chunk:
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError("Downloaded file too large")
+                        f.write(chunk)
+        return tmp_path
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def ffprobe_has_audio(path: str) -> bool:
+    """Run ffprobe and check if the file contains at least one audio stream."""
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "a",
+            "-show_entries", "stream=index",
+            "-of", "default=nw=1",
+            path
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return bool(res.stdout.strip())
+    except Exception:
+        return False
 
 @torch.inference_mode()
 def handler(job):
@@ -74,8 +143,21 @@ def handler(job):
     ref_audio_path = params['ref_audio']
     is_temp_file = False
     if ref_audio_path.startswith("http"):
-        ref_audio_path = download_file(ref_audio_path)
-        is_temp_file = True
+        # SSRF protection
+        if not is_public_url(ref_audio_path):
+            return {"error": "ref_audio URL is not allowed"}
+        try:
+            ref_audio_path = download_file(ref_audio_path)
+            is_temp_file = True
+        except Exception as e:
+            return {"error": f"failed to download ref_audio: {str(e)}"}
+
+    # Minimal format validation via ffprobe
+    try:
+        if not ffprobe_has_audio(ref_audio_path):
+            return {"error": "ref_audio does not contain an audio stream"}
+    except Exception as e:
+        return {"error": f"ffprobe check failed: {str(e)}"}
 
     try:
         # Set seed if provided
@@ -89,11 +171,16 @@ def handler(job):
             ref_text=params['ref_text']
         )
 
-        # Process output
-        audio_url = _save_and_upload_audio(wavs[0], sr, job["id"])
+        # Process output: enforce libopus/ogg and return structured audio object
+        audio_b64 = _save_and_upload_audio(wavs[0], sr, job["id"])
 
         return {
-            "audio_url": audio_url,
+            "output": {
+                "audio": {
+                    "data": audio_b64,
+                    "mime_type": "audio/ogg; codecs=opus"
+                }
+            },
             "sampling_rate": sr,
             "seed": params['seed']
         }
@@ -104,7 +191,10 @@ def handler(job):
         return {"error": str(err)}
     finally:
         if is_temp_file and os.path.exists(ref_audio_path):
-            os.remove(ref_audio_path)
+            try:
+                os.remove(ref_audio_path)
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     runpod.serverless.start({"handler": handler})
