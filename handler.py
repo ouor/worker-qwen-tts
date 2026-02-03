@@ -175,14 +175,9 @@ def handler(job):
         audio_b64 = _save_and_upload_audio(wavs[0], sr, job["id"])
 
         return {
-            "output": {
-                "audio": {
-                    "data": audio_b64,
-                    "mime_type": "audio/ogg; codecs=opus"
-                }
-            },
+            "mime_type": "audio/ogg; codecs=opus",
             "sampling_rate": sr,
-            "seed": params['seed']
+            "data": audio_b64,
         }
 
     except Exception as err:
